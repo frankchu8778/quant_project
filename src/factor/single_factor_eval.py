@@ -50,68 +50,67 @@ DEFAULT_RETURN_WINDOWS: Tuple[Tuple[str, int, int], ...] = (
 )
 
 
-def add_forward_returns(
-    df: pl.DataFrame,
-    price_col: str = "close_adj",
-    windows: Sequence[Tuple[str, int, int]] = DEFAULT_RETURN_WINDOWS,
-    overwrite: bool = False,
-) -> pl.DataFrame:
-    """
-    在原始 df 寫入未來報酬欄位。
-    因子在 T 日形成，T+1 收盤進場，T+n+1 收盤出場。
-    """
-    if price_col not in df.columns:
-        raise ValueError(f"df 缺少價格欄位 {price_col!r}")
-
-    need = [name for name, _, _ in windows if overwrite or name not in df.columns]
-    if not need:
-        return df
-
-    exprs = []
-    for name, end_lead, start_lead in windows:
-        if name not in need:
-            continue
-        exprs.append(
-            (
-                pl.col(price_col).shift(-end_lead).over("symbol")
-                / pl.col(price_col).shift(-start_lead).over("symbol")
-                - 1
-            ).alias(name)
-        )
-    return df.sort(["symbol", "date"]).with_columns(exprs)
-
-
-def add_returns_lag(
-    df: pl.DataFrame,
-    source_col: str = "1day_return",
-    max_lag: int = 20,
-    overwrite: bool = False,
-) -> pl.DataFrame:
-    """把 1day_return 往前推 0..max_lag 天，寫成 returns_lag{i}（等同 cal_pct_lag）。"""
-    if source_col not in df.columns:
-        raise ValueError(f"df 缺少 {source_col!r}，請先呼叫 add_forward_returns")
-
-    exprs = []
-    for i in range(0, max_lag + 1):
-        col = f"returns_lag{i}"
-        if not overwrite and col in df.columns:
-            continue
-        exprs.append(pl.col(source_col).shift(-i).over("symbol").alias(col))
-    if not exprs:
-        return df
-    return df.sort(["symbol", "date"]).with_columns(exprs)
-
-
 def prepare_eval_returns(
     df: pl.DataFrame,
     price_col: str = "close_adj",
     windows: Sequence[Tuple[str, int, int]] = DEFAULT_RETURN_WINDOWS,
     max_lag: int = 20,
+    overwrite: bool = False,
 ) -> pl.DataFrame:
-    """一次補齊驗證用的未來報酬與 lag 報酬。"""
-    df = add_forward_returns(df, price_col=price_col, windows=windows)
-    df = add_returns_lag(df, source_col="1day_return", max_lag=max_lag)
-    return df
+    """
+    一次補齊驗證用的未來報酬與 lag 報酬。
+    因子在 T 日形成，T+1 收盤進場，T+n+1 收盤出場；
+    再把 1day_return 往前推 0..max_lag 天寫成 returns_lag{i}（等同 cal_pct_lag）。
+
+    實作：先保證 (symbol, date) 有序，再用 plain shift + symbol 邊界守衛
+    （等價 over('symbol')，但避免 window 分組開銷）。
+    """
+    if price_col not in df.columns:
+        raise ValueError(f"df 缺少價格欄位 {price_col!r}")
+
+    need_fwd = {name for name, _, _ in windows if overwrite or name not in df.columns}
+    need_lag = [
+        i
+        for i in range(0, max_lag + 1)
+        if overwrite or f"returns_lag{i}" not in df.columns
+    ]
+    if not need_fwd and not need_lag:
+        return df
+
+    if need_lag and "1day_return" not in need_fwd and "1day_return" not in df.columns:
+        raise ValueError("df 缺少 '1day_return'，無法計算 returns_lag")
+
+    # 有序區塊內的 lead；跨 symbol 邊界填 null（等價 shift.over("symbol")）
+    # 同一 lead 共用 Expr，lazy CSE 只物化一次
+    price_leads: Dict[int, pl.Expr] = {}
+
+    def lead(col: str, n: int) -> pl.Expr:
+        if col == price_col and n in price_leads:
+            return price_leads[n]
+        expr = (
+            pl.when(pl.col("symbol") == pl.col("symbol").shift(-n))
+            .then(pl.col(col).shift(-n))
+            .otherwise(None)
+        )
+        if col == price_col:
+            price_leads[n] = expr
+        return expr
+
+    fwd_exprs = [
+        (lead(price_col, end_lead) / lead(price_col, start_lead) - 1).alias(name)
+        for name, end_lead, start_lead in windows
+        if name in need_fwd
+    ]
+    lag_exprs = [lead("1day_return", i).alias(f"returns_lag{i}") for i in need_lag]
+
+    lf = df.lazy()
+    if not df.is_sorted("symbol", "date"):
+        lf = lf.sort(["symbol", "date"])
+    if fwd_exprs:
+        lf = lf.with_columns(fwd_exprs)
+    if lag_exprs:
+        lf = lf.with_columns(lag_exprs)
+    return lf.collect()
 
 
 def screen_factor_ic_metrics(

@@ -110,6 +110,30 @@ def encode_limit_status(df):
     )
 
 
+def add_can_trade(df):
+    """依漲跌停與收盤價位置標記當日能否買／賣。
+
+    預設 can_buy=1、can_sell=1。
+    漲停(limit_status=1) 且 close==high → can_buy=0（收在漲停買不到）。
+    跌停(limit_status=-1) 且 close==low → can_sell=0（收在跌停賣不掉）。
+    需先 encode_limit_status。
+    """
+    import polars as pl
+
+    return df.with_columns(
+        pl.when((pl.col('limit_status') == 1) & (pl.col('close') == pl.col('high')))
+        .then(0)
+        .otherwise(1)
+        .cast(pl.Int8)
+        .alias('can_buy'),
+        pl.when((pl.col('limit_status') == -1) & (pl.col('close') == pl.col('low')))
+        .then(0)
+        .otherwise(1)
+        .cast(pl.Int8)
+        .alias('can_sell'),
+    )
+
+
 def encode_special_stock_flags(df):
     """注意(A)／處置(D)／全額交割(Y) → 1，缺失 → 0。"""
     import polars as pl
@@ -160,6 +184,7 @@ def encode_ohlcv_codes(df, *, exchange_map=None, setting_dir=None):
     df = encode_limit_status(df)
     df = encode_special_stock_flags(df)
     df = encode_market(df, exchange_map=exchange_map, setting_dir=setting_dir)
+    df = add_can_trade(df)
     return df
 
 
@@ -216,6 +241,7 @@ def process_OHLCV_df(df):
     df = encode_limit_status(df)
     df = encode_special_stock_flags(df)
     df, _ = process_and_validate_spread(df)
+    df = add_can_trade(df)
     return df.select(keep_col)
 
 
@@ -256,6 +282,16 @@ if __name__ == '__main__':
     # encode_limit_status：+ → 1，- → -1，null → 0
     lim = encode_limit_status(pl.DataFrame({'limit_status': ['+', '-', None, '+']}))
     assert lim['limit_status'].to_list() == [1, -1, 0, 1]
+
+    # add_can_trade：封死漲停買不到、封死跌停賣不掉；摸到但未收在極值仍可交易
+    trade = add_can_trade(pl.DataFrame({
+        'limit_status': [1, 1, -1, -1, 0],
+        'high': [110.0, 110.0, 95.0, 95.0, 100.0],
+        'low': [100.0, 100.0, 90.0, 90.0, 99.0],
+        'close': [110.0, 105.0, 90.0, 92.0, 100.0],
+    }))
+    assert trade['can_buy'].to_list() == [0, 1, 1, 1, 1]
+    assert trade['can_sell'].to_list() == [1, 1, 0, 1, 1]
 
     # encode_ohlcv_codes：含 market
     coded = encode_ohlcv_codes(

@@ -33,3 +33,10 @@ pyrightconfig.json
 
 
 prepare_ramdisk.sh
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+graft/
+
+# 內嵌 worktree 與已遷到 research_platform 的 Databento 程式 (含 API key 與快取, 不進版控)
+.claude/worktrees/
+src/manage_database/Databento_future/

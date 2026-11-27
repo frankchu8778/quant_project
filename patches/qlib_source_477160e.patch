@@ -1,0 +1,1052 @@
+diff --git a/qlib/data/dataset/handler.py b/qlib/data/dataset/handler.py
+index b6ee9579..81557ed0 100644
+--- a/qlib/data/dataset/handler.py
++++ b/qlib/data/dataset/handler.py
+@@ -413,6 +413,79 @@ class DataHandlerLP(DataHandler):
+         - Processed data like `self._infer` or `self._learn` are underlying data processed with different processors
+         - `segments` in Qlib's `Dataset` like "train" and "test" are simply the time segmentations when querying data("train" are often before "test" in time-series).
+         - For example, you can query `data._infer` processed by `infer_processors` in the "train" time segmentation.
++    # DataHandlerLP 類別說明文檔
++
++    ## 概述
++
++    `DataHandlerLP` 是 Qlib 中一個帶有 **(L)earnable (P)rocessor** 的數據處理器類別。它繼承自 `DataHandler`，主要用於處理需要區分學習（訓練）和推理（預測）階段的數據處理場景。
++
++    ## 設計動機
++
++    - 允許在學習和推理階段使用不同的處理器工作流程
++    - 解決訓練和預測時數據處理需求不同的問題
++
++    ## 產生的數據類型
++
++    此處理器會產生三種 `pd.DataFrame` 格式的數據：
++
++    1. **`DK_R` / `self._data`**
++    - 從數據加載器載入的原始數據
++    - 未經任何處理的原始數據
++
++    2. **`DK_I` / `self._infer`**
++    - 用於推理（預測）的處理後數據
++    - 經過 `shared_processors` 和 `infer_processors` 處理
++
++    3. **`DK_L` / `self._learn`**
++    - 用於學習（訓練模型）的處理後數據
++    - 根據 `process_type` 決定處理流程
++
++    ## 為什麼需要不同的處理流程？
++
++    ### 1. 股票池可能不同
++    - 學習階段和推理階段的股票池（instrument universe）可能不同
++    - 例如：訓練時使用歷史所有股票，預測時只使用當前可交易的股票
++
++    ### 2. 依賴標籤的處理
++    - 某些樣本的處理需要依賴標籤（label）
++    - 例如：觸及漲跌停的樣本可能需要特殊處理或直接丟棄
++    - **重要**：這類處理器僅應用於學習階段，因為推理時沒有標籤
++
++    ## 處理類型（Process Type）
++
++    ### PTYPE_I = "independent"（獨立模式）
++
++    - `self._infer` 將被處理為：`shared_processors` + `infer_processors`
++    - `self._learn` 將被處理為：`shared_processors` + `learn_processors`
++    - 兩種數據完全獨立處理
++
++    ### PTYPE_A = "append"（追加模式，預設）
++
++    - `self._infer` 將被處理為：`shared_processors` + `infer_processors`
++    - `self._learn` 將被處理為：`shared_processors` + `infer_processors` + `learn_processors`
++    - 學習數據是在推理數據的基礎上，再經過學習處理器處理
++
++    ## 初始化參數
++
++    DataHandlerLP(
++        instruments=None,              # 股票池
++        start_time=None,               # 開始時間
++        end_time=None,                 # 結束時間
++        data_loader=None,              # 數據加載器
++        infer_processors=[],           # 推理處理器列表
++        learn_processors=[],           # 學習處理器列表
++        shared_processors=[],          # 共享處理器列表
++        process_type=PTYPE_A,          # 處理類型（預設為追加模式）
++        drop_raw=False,                # 是否丟棄原始數據
++        **kwargs
++    )
++
++    
++    
++    
++    
++    
++    
+     """
+ 
+     # based on `self._data`, _infer and _learn are genrated after processors
+diff --git a/qlib/data/ops.py b/qlib/data/ops.py
+index d9a2ffbb..d8cae664 100644
+--- a/qlib/data/ops.py
++++ b/qlib/data/ops.py
+@@ -59,7 +59,88 @@ class ElemOperator(ExpressionOps):
+ 
+     def get_extended_window_size(self):
+         return self.feature.get_extended_window_size()
++# 橫截面算子抽象基類
++class XSectionOperator(ElemOperator):
++    producer_instrument = {}
++
++    def set_population(self, population):
++        super(XSectionOperator, self).set_population(population)
++        population_sorted = sorted(population)
++        if str(self) not in self.producer_instrument:
++            self.producer_instrument[str(self)] = population_sorted[
++                len(self.producer_instrument) % len(population_sorted)
++            ]
++
++    def _process_df(self, df, **_) -> pd.DataFrame:
++        raise NotImplementedError("This function must be implemented in your newly defined feature")
++
++    def _load_internal(self, instrument, start_index, end_index, *args) -> pd.Series:
++        from .cache import H  , SharedMemCacheUnit # pylint: disable=C0415
++
++        if H["fs"] is None:
++            H.create_shared_cache({})
++        SharedMemCacheUnit.add_lock(str(self))   # 先為此算子建立 lock，否則 H["fs"].locks[str(self)] 會 KeyError
++
++        cache_key = str(self), instrument, *args
++
++        if cache_key not in H["fs"]:
++            # get_module_logger(self.__class__.__name__).info(f"Acquiring lock {id(H['fs'].locks[str(self)])} for {str(self)} in {os.getpid()}")
++            H["fs"].locks[str(self)].acquire()
++            try:
++                if cache_key not in H["fs"]:
++                    # get_module_logger(self.__class__.__name__).info(f"calculating: {str(self)} for instrument {instrument}")
++                    #df, inst_ranges = self._load_all_instruments(start_index, end_index, *args)
++                    df, inst_ranges = self._load_all_instruments(instrument, start_index, end_index, *args)
++                    df = self._process_df(df)
++
++                    for inst in df.columns:
++                        inst_cache_key = str(self), inst, *args
++                        inst_st, inst_ed = inst_ranges.get(inst, (None, None))
++                        inst_st = start_index if inst_st is None else max(inst_st, start_index)
++                        inst_ed = end_index if inst_ed is None else min(inst_ed, end_index)
++
++                        H["fs"][inst_cache_key] = (
++                            df.loc[inst_st:inst_ed, inst].rename(str(self)),
++                            start_index,
++                            end_index,
++                        )
++                # else:
++                #     get_module_logger(self.__class__.__name__).info(f"cache hit after waiting: {str(self)}")
++            finally:
++                # get_module_logger(self.__class__.__name__).info(f"Release lock {id(H['fs'].locks[str(self)])} for {str(self)} in {os.getpid()}")
++                H["fs"].locks[str(self)].release()
++
++        return H["fs"][cache_key][0]
++
++    #def _load_all_instruments(self, start_index, end_index, *args) -> pd.DataFrame:
++    def _load_all_instruments(self, instrument, start_index, end_index, *args) -> pd.DataFrame:
++        population = getattr(self, "population", None)
++        if population is None:
++            population = [instrument]
++        if isinstance(population, dict):
++            def mask_data(series, spans):
++                ...
++            sub_features = [
++                mask_data(self.feature.load(inst, start_index, end_index, *args).rename(inst), spans)
++                for inst, spans in population.items()
++            ]
++        else:
++            sub_features = [
++                self.feature.load(inst, start_index, end_index, *args).rename(inst)
++                for inst in population
++            ]
++        mydf = pd.concat([s for s in sub_features if not s.empty], axis=1, join="outer", sort=True)
++        inst_ranges = {s.name: (s.index.min(), s.index.max()) for s in sub_features if not s.empty}
++
++        return mydf, inst_ranges
++
++    @property
++    def require_cs_info(self):
++        return True
+ 
++    @property
++    def adjust_status(self):
++        return 0
+ 
+ class ChangeInstrument(ElemOperator):
+     """Change Instrument Operator
+@@ -131,6 +212,8 @@ class Abs(NpElemOperator):
+     ----------
+     Expression
+         a feature instance with absolute output
++    ----------
++    絕對值
+     """
+ 
+     def __init__(self, feature):
+@@ -149,6 +232,8 @@ class Sign(NpElemOperator):
+     ----------
+     Expression
+         a feature instance with sign
++    ----------
++    取正負號
+     """
+ 
+     def __init__(self, feature):
+@@ -176,6 +261,9 @@ class Log(NpElemOperator):
+     ----------
+     Expression
+         a feature instance with log
++    ----------
++    取對數 取對數
++
+     """
+ 
+     def __init__(self, feature):
+@@ -196,6 +284,8 @@ class Mask(NpElemOperator):
+     ----------
+     Expression
+         a feature instance with masked instrument
++    ----------
++    掩蔽 掩蔽 篩選
+     """
+ 
+     def __init__(self, feature, instrument):
+@@ -221,6 +311,8 @@ class Not(NpElemOperator):
+     ----------
+     Feature:
+         feature elementwise not output
++    ----------
++    取反
+     """
+ 
+     def __init__(self, feature):
+@@ -349,6 +441,8 @@ class Power(NpPairOperator):
+     ----------
+     Feature:
+         The bases in feature_left raised to the exponents in feature_right
++    ----------
++    指數運算
+     """
+ 
+     def __init__(self, feature_left, feature_right):
+@@ -369,6 +463,8 @@ class Add(NpPairOperator):
+     ----------
+     Feature:
+         two features' sum
++    ----------
++    加法
+     """
+ 
+     def __init__(self, feature_left, feature_right):
+@@ -389,6 +485,8 @@ class Sub(NpPairOperator):
+     ----------
+     Feature:
+         two features' subtraction
++    ----------
++    減法
+     """
+ 
+     def __init__(self, feature_left, feature_right):
+@@ -409,6 +507,8 @@ class Mul(NpPairOperator):
+     ----------
+     Feature:
+         two features' product
++    ----------
++    乘法
+     """
+ 
+     def __init__(self, feature_left, feature_right):
+@@ -429,6 +529,8 @@ class Div(NpPairOperator):
+     ----------
+     Feature:
+         two features' division
++    ----------
++    除法
+     """
+ 
+     def __init__(self, feature_left, feature_right):
+@@ -437,7 +539,7 @@ class Div(NpPairOperator):
+ 
+ class Greater(NpPairOperator):
+     """Greater Operator
+-
++    
+     Parameters
+     ----------
+     feature_left : Expression
+@@ -449,6 +551,8 @@ class Greater(NpPairOperator):
+     ----------
+     Feature:
+         greater elements taken from the input two features
++    ----------
++    大於
+     """
+ 
+     def __init__(self, feature_left, feature_right):
+@@ -469,6 +573,8 @@ class Less(NpPairOperator):
+     ----------
+     Feature:
+         smaller elements taken from the input two features
++    ----------
++    小於
+     """
+ 
+     def __init__(self, feature_left, feature_right):
+@@ -489,6 +595,8 @@ class Gt(NpPairOperator):
+     ----------
+     Feature:
+         bool series indicate `left > right`
++    ----------
++    大於等於
+     """
+ 
+     def __init__(self, feature_left, feature_right):
+diff --git a/scripts/dump_bin.py b/scripts/dump_bin.py
+index cb8ed72d..32bbb9d8 100644
+--- a/scripts/dump_bin.py
++++ b/scripts/dump_bin.py
+@@ -17,6 +17,7 @@ from loguru import logger
+ from qlib.utils import fname_to_code, code_to_fname
+ 
+ 
++
+ def read_as_df(file_path: Union[str, Path], **kwargs) -> pd.DataFrame:
+     """
+     Read a csv or parquet file into a pandas DataFrame.
+@@ -111,6 +112,7 @@ class DumpDataBase:
+             exclude_fields = exclude_fields.split(",")
+         if isinstance(include_fields, str):
+             include_fields = include_fields.split(",")
++
+         self._exclude_fields = tuple(filter(lambda x: len(x) > 0, map(str.strip, exclude_fields)))
+         self._include_fields = tuple(filter(lambda x: len(x) > 0, map(str.strip, include_fields)))
+         self.file_suffix = file_suffix
+@@ -129,6 +131,7 @@ class DumpDataBase:
+         self.works = max_workers
+         self.date_field_name = date_field_name
+ 
++        # 設置 qlib 目錄 ------------------------------------------------------------
+         self._calendars_dir = self.qlib_dir.joinpath(self.CALENDARS_DIR_NAME)
+         self._features_dir = self.qlib_dir.joinpath(self.FEATURES_DIR_NAME)
+         self._instruments_dir = self.qlib_dir.joinpath(self.INSTRUMENTS_DIR_NAME)
+@@ -201,6 +204,7 @@ class DumpDataBase:
+                 self.INSTRUMENTS_START_FIELD,
+                 self.INSTRUMENTS_END_FIELD,
+             ],
++            dtype={self.symbol_field_name: str},  # 強制第一欄為 str
+         )
+ 
+         return df
+@@ -211,19 +215,38 @@ class DumpDataBase:
+         result_calendars_list = [self._format_datetime(x) for x in calendars_data]
+         np.savetxt(calendars_path, result_calendars_list, fmt="%s", encoding="utf-8")
+ 
+-    def save_instruments(self, instruments_data: Union[list, pd.DataFrame]):
++    def save_instruments(self, instruments_data: Union[list, pd.DataFrame], dry_run: bool = False):
++        if dry_run and isinstance(instruments_data, pd.DataFrame):
++            # dry_run: 只做與寫入前相同的轉換以驗證（會拋出與正式寫入相同的錯誤）
++            _df_fields = [self.symbol_field_name, self.INSTRUMENTS_START_FIELD, self.INSTRUMENTS_END_FIELD]
++            _ = instruments_data.loc[:, _df_fields].copy()
++            _[self.symbol_field_name] = _[self.symbol_field_name].apply(
++                lambda x: fname_to_code(x.lower()).upper()
++            )
++            return
+         self._instruments_dir.mkdir(parents=True, exist_ok=True)
+         instruments_path = str(self._instruments_dir.joinpath(self.INSTRUMENTS_FILE_NAME).resolve())
+         if isinstance(instruments_data, pd.DataFrame):
+             _df_fields = [self.symbol_field_name, self.INSTRUMENTS_START_FIELD, self.INSTRUMENTS_END_FIELD]
+             instruments_data = instruments_data.loc[:, _df_fields]
+             instruments_data[self.symbol_field_name] = instruments_data[self.symbol_field_name].apply(
+-                lambda x: fname_to_code(x.lower()).upper()
++                lambda x: fname_to_code(str(x).lower()).upper()
+             )
+             instruments_data.to_csv(instruments_path, header=False, sep=self.INSTRUMENTS_SEP, index=False)
+         else:
+             np.savetxt(instruments_path, instruments_data, fmt="%s", encoding="utf-8")
+-
++    # def save_instruments(self, instruments_data: Union[list, pd.DataFrame]):
++    #     self._instruments_dir.mkdir(parents=True, exist_ok=True)
++    #     instruments_path = str(self._instruments_dir.joinpath(self.INSTRUMENTS_FILE_NAME).resolve())
++    #     if isinstance(instruments_data, pd.DataFrame):
++    #         _df_fields = [self.symbol_field_name, self.INSTRUMENTS_START_FIELD, self.INSTRUMENTS_END_FIELD]
++    #         instruments_data = instruments_data.loc[:, _df_fields]
++    #         instruments_data[self.symbol_field_name] = instruments_data[self.symbol_field_name].apply(
++    #             lambda x: fname_to_code(x.lower()).upper()
++    #         )
++    #         instruments_data.to_csv(instruments_path, header=False, sep=self.INSTRUMENTS_SEP, index=False)
++    #     else:
++    #         np.savetxt(instruments_path, instruments_data, fmt="%s", encoding="utf-8")    
+     def data_merge_calendar(self, df: pd.DataFrame, calendars_list: List[pd.Timestamp]) -> pd.DataFrame:
+         # calendars
+         calendars_df = pd.DataFrame(data=calendars_list, columns=[self.date_field_name])
+@@ -254,6 +277,9 @@ class DumpDataBase:
+         if _df.empty:
+             logger.warning(f"{features_dir.name} data is not in calendars")
+             return
++        # dry_run: 只做驗證，不寫入
++        if getattr(self, "_dry_run", False):
++            return
+         # used when creating a bin file
+         date_index = self.get_datetime_index(_df, calendar_list)
+         for field in self.get_dump_fields(_df.columns):
+@@ -538,5 +564,616 @@ class DumpDataUpdate(DumpDataBase):
+         self.save_instruments(df.reset_index())
+ 
+ 
++
++
++class DumpDataAllFromDataFrame(DumpDataBase):
++    """
++    直接從 DataFrame 轉換為 Qlib 格式的類
++    支持單個 DataFrame 包含多隻股票的數據
++    """
++    
++    def __init__(
++        self,
++        df: pd.DataFrame,
++        qlib_dir: str,
++        date_field_name: str = "date",
++        symbol_field_name: str = "instrument",
++        exclude_fields: str = "",
++        include_fields: str = "",
++        freq: str = "day",
++        max_workers: int = 20,
++    ):
++        """
++        Parameters
++        ----------
++        df: pd.DataFrame
++            包含所有股票數據的 DataFrame，必須包含 date 和 symbol_field_name 欄位
++        qlib_dir: str
++            qlib 數據目錄
++        date_field_name: str, default "date"
++            日期欄位名稱
++        symbol_field_name: str, default "instrument"
++            股票代碼欄位名稱
++        exclude_fields: str
++            要排除的欄位（逗號分隔）
++        include_fields: str
++            要包含的欄位（逗號分隔），如果為空則包含所有欄位（除了 date 和 symbol_field_name）
++        freq: str, default "day"
++            頻率
++        max_workers: int, default 16
++            並行處理的線程數
++        """
++        # 初始化基礎類（不傳 data_path）
++        self.df = df.copy()
++        self.symbol_field_name = symbol_field_name
++        self.date_field_name = date_field_name
++        self.freq = freq
++        self.works = max_workers
++        
++        # 處理欄位過濾
++        if isinstance(exclude_fields, str):
++            exclude_fields = exclude_fields.split(",")
++        if isinstance(include_fields, str):
++            include_fields = include_fields.split(",")
++        self._exclude_fields = tuple(filter(lambda x: len(x) > 0, map(str.strip, exclude_fields)))
++        self._include_fields = tuple(filter(lambda x: len(x) > 0, map(str.strip, include_fields)))
++        
++        
++        self.qlib_dir = Path(qlib_dir).expanduser()
++        self._calendars_dir = self.qlib_dir / "calendars"
++        self._features_dir = self.qlib_dir / "features"
++        self._instruments_dir = self.qlib_dir / "instruments"
++        
++        # 確保目錄存在
++        self._calendars_dir.mkdir(parents=True, exist_ok=True)
++        self._features_dir.mkdir(parents=True, exist_ok=True)
++        self._instruments_dir.mkdir(parents=True, exist_ok=True)
++        
++        # 日曆格式
++        self.calendar_format = self.DAILY_FORMAT if self.freq == "day" else self.HIGH_FREQ_FORMAT
++        self._mode = self.ALL_MODE
++
++        # 預處理 DataFrame
++        self._preprocess_dataframe()
++        
++        self._calendars_list = []
++        self._kwargs = {}
++    
++    def _preprocess_dataframe(self):
++        """預處理 DataFrame：確保日期格式正確，檢查必要欄位"""
++        # 檢查必要欄位
++        if self.date_field_name not in self.df.columns:
++            raise ValueError(f"DataFrame 必須包含 '{self.date_field_name}' 欄位")
++        if self.symbol_field_name not in self.df.columns:
++            raise ValueError(f"DataFrame 必須包含 '{self.symbol_field_name}' 欄位")
++        
++        # 轉換日期格式
++        if not pd.api.types.is_datetime64_any_dtype(self.df[self.date_field_name]):
++            self.df[self.date_field_name] = pd.to_datetime(self.df[self.date_field_name])
++        
++        # 確保股票代碼為字符串
++        self.df[self.symbol_field_name] = self.df[self.symbol_field_name].astype(str)
++        
++        # 去重
++        self.df = self.df.drop_duplicates(subset=[self.symbol_field_name, self.date_field_name])
++    
++    def _get_all_date(self):
++        """從 DataFrame 收集所有日期和股票時間範圍"""
++        logger.info("start get all date......")
++        all_datetime = set()
++        date_range_list = []
++        
++        # 按股票分組處理
++        grouped = self.df.groupby(self.symbol_field_name)
++        
++        for symbol, group_df in tqdm(grouped, desc="收集日期信息"):
++            # 獲取該股票的日期範圍
++            dates = group_df[self.date_field_name]
++            all_datetime.update(dates)
++            
++            if len(dates) > 0:
++                _begin_time = dates.min()
++                _end_time = dates.max()
++                if isinstance(_begin_time, pd.Timestamp) and isinstance(_end_time, pd.Timestamp):
++                    _begin_time_str = self._format_datetime(_begin_time)
++                    _end_time_str = self._format_datetime(_end_time)
++                    symbol_upper = fname_to_code(str(symbol).lower()).upper()
++                    _inst_fields = [symbol_upper, _begin_time_str, _end_time_str]
++                    date_range_list.append(f"{self.INSTRUMENTS_SEP.join(_inst_fields)}")
++        
++        self._kwargs["all_datetime_set"] = all_datetime
++        self._kwargs["date_range_list"] = date_range_list
++        logger.info("end of get all date.\n")
++    
++    def _dump_calendars(self):
++        """生成日曆文件"""
++        logger.info("start dump calendars......")
++        self._calendars_list = sorted(map(pd.Timestamp, self._kwargs["all_datetime_set"]))
++        self.save_calendars(self._calendars_list)
++        logger.info("end of calendars dump.\n")
++    
++    def _dump_instruments(self):
++        """生成 instruments/all.txt"""
++        logger.info("start dump instruments......")
++        self.save_instruments(self._kwargs["date_range_list"])
++        logger.info("end of instruments dump.\n")
++    
++    def _dump_features(self):
++        """將 DataFrame 按股票分組並寫入 bin 文件"""
++        logger.info("start dump features......")
++        
++        # 按股票分組
++        grouped = self.df.groupby(self.symbol_field_name)
++        
++        with tqdm(total=len(grouped)) as p_bar:
++            for symbol, group_df in grouped:
++                # 轉換股票代碼格式
++                code = fname_to_code(str(symbol).lower()).upper()
++                
++                # 去重和排序（保持 date_field_name 作為列）
++                df_processed = group_df.drop_duplicates(
++                    subset=[self.date_field_name]
++                ).sort_values(self.date_field_name)
++                
++                # 創建 features 目錄
++                features_dir = self._features_dir.joinpath(code_to_fname(code).lower())
++                features_dir.mkdir(parents=True, exist_ok=True)
++                
++                # 寫入 bin 文件（data_merge_calendar 會處理索引設置）
++                self._data_to_bin(df_processed, self._calendars_list, features_dir)
++                
++                p_bar.update()
++        
++        logger.info("end of features dump.\n")
++    
++    def dump(self):
++        """執行完整的轉換流程"""
++        self._get_all_date()
++        self._dump_calendars()
++        self._dump_instruments()
++        self._dump_features()
++
++class DumpDataFixFromDataFrame(DumpDataAllFromDataFrame):
++    """
++    從 DataFrame 添加新股票的類（繼承自 DumpDataAllFromDataFrame）
++    只處理新股票，不影響現有股票數據
++    """
++    
++    def _dump_instruments(self):
++        """只添加新股票到 instruments/all.txt"""
++        logger.info("start dump instruments......")
++        
++        # 讀取現有 instruments
++        inst_path = self._instruments_dir / self.INSTRUMENTS_FILE_NAME
++        if inst_path.exists():
++            self._old_instruments = (
++                self._read_instruments(inst_path)
++                .set_index([self.symbol_field_name])
++                .to_dict(orient="index")
++            )
++        else:
++            self._old_instruments = {}
++        
++        # 從 DataFrame 中找出新股票
++        grouped = self.df.groupby(self.symbol_field_name)
++        new_stocks_info = {}
++        
++        for symbol, group_df in tqdm(grouped, desc="處理新股票"):
++            symbol_upper = fname_to_code(str(symbol).lower()).upper()
++            
++            # 只處理不在現有 instruments 中的股票
++            if symbol_upper not in self._old_instruments:
++                dates = group_df[self.date_field_name]
++                if len(dates) > 0:
++                    _begin_time = dates.min()
++                    _end_time = dates.max()
++                    if isinstance(_begin_time, pd.Timestamp) and isinstance(_end_time, pd.Timestamp):
++                        _dt_map = self._old_instruments.setdefault(symbol_upper, dict())
++                        _dt_map[self.INSTRUMENTS_START_FIELD] = self._format_datetime(_begin_time)
++                        _dt_map[self.INSTRUMENTS_END_FIELD] = self._format_datetime(_end_time)
++                        new_stocks_info[symbol_upper] = group_df
++        
++        # 更新 self.df 只包含新股票（用於後續處理）
++        if new_stocks_info:
++            new_symbols = list(new_stocks_info.keys())
++            self.df = self.df[
++                self.df[self.symbol_field_name].str.upper().isin(
++                    [fname_to_code(s.lower()) for s in new_symbols]
++                )
++            ]
++        
++        # 保存更新後的 instruments
++        _inst_df = pd.DataFrame.from_dict(self._old_instruments, orient="index")
++        _inst_df.index.names = [self.symbol_field_name]
++        self.save_instruments(_inst_df.reset_index())
++        logger.info("end of instruments dump.\n")
++    
++    def dump(self):
++        """執行流程：讀取現有日曆和 instruments，只處理新股票"""
++        # 讀取現有日曆
++        cal_path = self._calendars_dir / f"{self.freq}.txt"
++        if cal_path.exists():
++            self._calendars_list = self._read_calendars(cal_path)
++        else:
++            # 如果日曆不存在，使用完整流程
++            self._get_all_date()
++            self._dump_calendars()
++        
++        # 處理 instruments（只添加新股票）
++        self._dump_instruments()
++        
++        # 只為新股票寫入 features
++        if not self.df.empty:
++            self._dump_features()
++        else:
++            logger.info("沒有新股票需要處理")
++
++
++class DumpDataUpdateFromDataFrame(DumpDataBase):
++    """
++    從 DataFrame 增量更新數據的類（繼承自 DumpDataBase）
++    對於已存在的股票：只追加新日期
++    對於新股票：完整導入
++    """
++    
++    def __init__(
++        self,
++        df: pd.DataFrame,
++        qlib_dir: str,
++        date_field_name: str = "date",
++        symbol_field_name: str = "instrument",
++        exclude_fields: str = "",
++        include_fields: str = "",
++        freq: str = "day",
++        max_workers: int = 16,
++        dry_run: bool = False,
++    ):
++        """
++        Parameters
++        ----------
++        df: pd.DataFrame
++            包含所有股票數據的 DataFrame
++        qlib_dir: str
++            qlib 數據目錄
++        date_field_name: str, default "date"
++            日期欄位名稱
++        symbol_field_name: str, default "instrument"
++            股票代碼欄位名稱
++        exclude_fields: str
++            要排除的欄位
++        include_fields: str
++            要包含的欄位
++        freq: str, default "day"
++            頻率
++        max_workers: int, default 16
++            並行處理的線程數
++        dry_run: bool, default False
++            若為 True，只做驗證與模擬，不寫入任何檔案；可先確認無誤再正式寫入
++        """
++        # 不調用 super().__init__()，因為不需要 data_path
++        self.df = df.copy()
++        self._dry_run = dry_run
++        self.symbol_field_name = symbol_field_name
++        self.date_field_name = date_field_name
++        self.freq = freq
++        self.works = max_workers
++        self._mode = self.UPDATE_MODE
++        
++        # 處理欄位過濾
++        if isinstance(exclude_fields, str):
++            exclude_fields = exclude_fields.split(",")
++        if isinstance(include_fields, str):
++            include_fields = include_fields.split(",")
++        self._exclude_fields = tuple(filter(lambda x: len(x) > 0, map(str.strip, exclude_fields)))
++        self._include_fields = tuple(filter(lambda x: len(x) > 0, map(str.strip, include_fields)))
++        
++        # 設置目錄
++        self.qlib_dir = Path(qlib_dir).expanduser()
++        self._calendars_dir = self.qlib_dir / "calendars"
++        self._features_dir = self.qlib_dir / "features"
++        self._instruments_dir = self.qlib_dir / "instruments"
++        
++        # 確保目錄存在
++        self._calendars_dir.mkdir(parents=True, exist_ok=True)
++        self._features_dir.mkdir(parents=True, exist_ok=True)
++        self._instruments_dir.mkdir(parents=True, exist_ok=True)
++        
++        # 日曆格式
++        self.calendar_format = self.DAILY_FORMAT if self.freq == "day" else self.HIGH_FREQ_FORMAT
++        
++        # 預處理 DataFrame
++        self._preprocess_dataframe()
++        
++        # 讀取現有日曆和 instruments
++        cal_path = self._calendars_dir / f"{self.freq}.txt"
++        if cal_path.exists():
++            self._old_calendar_list = self._read_calendars(cal_path)
++        else:
++            raise FileNotFoundError(f"找不到日曆文件: {cal_path}")
++        
++        inst_path = self._instruments_dir / self.INSTRUMENTS_FILE_NAME
++        if inst_path.exists():
++            self._update_instruments = (
++                self._read_instruments(inst_path)
++                .set_index([self.symbol_field_name])
++                .to_dict(orient="index")
++            )
++        else:
++            self._update_instruments = {}
++        
++        # 生成新日曆（追加新日期）
++        new_dates = sorted(
++            filter(
++                lambda x: x > self._old_calendar_list[-1],
++                self.df[self.date_field_name].unique()
++            )
++        )
++        self._new_calendar_list = self._old_calendar_list + [pd.Timestamp(d) for d in new_dates]
++    
++    def _preprocess_dataframe(self):
++        """預處理 DataFrame"""
++        if self.date_field_name not in self.df.columns:
++            raise ValueError(f"DataFrame 必須包含 '{self.date_field_name}' 欄位")
++        if self.symbol_field_name not in self.df.columns:
++            raise ValueError(f"DataFrame 必須包含 '{self.symbol_field_name}' 欄位")
++        
++        if not pd.api.types.is_datetime64_any_dtype(self.df[self.date_field_name]):
++            self.df[self.date_field_name] = pd.to_datetime(self.df[self.date_field_name])
++        
++        self.df[self.symbol_field_name] = self.df[self.symbol_field_name].astype(str)
++        self.df = self.df.drop_duplicates(subset=[self.symbol_field_name, self.date_field_name])
++    
++    def _dump_calendars(self):
++        """更新日曆文件"""
++        pass  # 在 dump() 中處理
++    
++    def _dump_instruments(self):
++        """更新 instruments（在 _dump_features 中處理）"""
++        pass
++    
++    def _dump_features(self):
++        """智能處理：追加新數據或新建股票"""
++        logger.info("start dump features......")
++        error_code = {}
++        
++        # 按股票分組處理
++        grouped = self.df.groupby(self.symbol_field_name, group_keys=False)
++        
++        for _code, _df in tqdm(grouped, desc="更新數據"):
++            _code = fname_to_code(str(_code).lower()).upper()
++            _start, _end = self._get_date(_df, is_begin_end=True)
++            
++            if not (isinstance(_start, pd.Timestamp) and isinstance(_end, pd.Timestamp)):
++                continue
++            
++            if _code in self._update_instruments:
++                # 已存在的股票：只追加新日期
++                old_end = pd.Timestamp(self._update_instruments[_code][self.INSTRUMENTS_END_FIELD])
++                _update_calendars = _df[
++                    _df[self.date_field_name] > old_end
++                ][self.date_field_name].sort_values().tolist()
++                
++                if _update_calendars:
++                    self._update_instruments[_code][self.INSTRUMENTS_END_FIELD] = self._format_datetime(_end)
++                    # 只處理新日期的數據
++                    _df_new = _df[_df[self.date_field_name] > old_end]
++                    if not _df_new.empty:
++                        try:
++                            self._dump_bin(_df_new, _update_calendars)
++                        except Exception as e:
++                            error_code[_code] = str(e)
++            else:
++                # 新股票：完整導入
++                _dt_range = self._update_instruments.setdefault(_code, dict())
++                _dt_range[self.INSTRUMENTS_START_FIELD] = self._format_datetime(_start)
++                _dt_range[self.INSTRUMENTS_END_FIELD] = self._format_datetime(_end)
++                try:
++                    self._dump_bin(_df, self._new_calendar_list)
++                except Exception as e:
++                    error_code[_code] = str(e)
++        
++        if error_code:
++            logger.warning(f"dump bin errors: {error_code}")
++        logger.info("end of features dump.\n")
++    
++    def _dump_bin(self, df: pd.DataFrame, calendar_list: List[pd.Timestamp]):
++        """處理單個股票的 DataFrame"""
++        if df.empty:
++            return
++        
++        # 轉換股票代碼格式
++        code = fname_to_code(str(df.iloc[0][self.symbol_field_name]).lower())
++        
++        # 去重
++        df = df.drop_duplicates(self.date_field_name)
++        
++        # 創建 features 目錄（dry_run 時不創建）
++        features_dir = self._features_dir.joinpath(code_to_fname(code).lower())
++        if not self._dry_run:
++            features_dir.mkdir(parents=True, exist_ok=True)
++        
++        # 寫入 bin 文件（dry_run 時 _data_to_bin 只做驗證不寫入）
++        self._data_to_bin(df, calendar_list, features_dir)
++    
++    def dump(self):
++        """執行更新流程；dry_run=True 時只驗證不寫入任何檔案"""
++        if self._dry_run:
++            logger.info("[DRY RUN] 開始驗證，不會寫入任何檔案……")
++        
++        # 更新日曆（dry_run 時跳過）
++        if not self._dry_run:
++            self.save_calendars(self._new_calendar_list)
++        
++        # 更新 features
++        self._dump_features()
++        
++        # 更新 instruments（dry_run 時只做轉換驗證、不寫檔）
++        df_instruments = pd.DataFrame.from_dict(self._update_instruments, orient="index")
++        df_instruments.index.names = [self.symbol_field_name]
++        self.save_instruments(df_instruments.reset_index(), dry_run=self._dry_run)
++        
++        if self._dry_run:
++            # dry_run 結束：輸出摘要
++            new_dates = self._new_calendar_list[len(self._old_calendar_list) :]
++            if new_dates:
++                new_dates_str = [self._format_datetime(d) for d in new_dates]
++                logger.info(
++                    f"[DRY RUN] 會新增至日曆的日期 ({len(new_dates_str)} 天): {new_dates_str[:5]}{'...' if len(new_dates_str) > 5 else ''}"
++                )
++            logger.info(
++                "[DRY RUN] 驗證完成，未寫入任何檔案。確認無誤後請以 dry_run=False 再執行一次以正式寫入。"
++            )
++
++
++class DumpNewFeatureFromDataFrame(DumpDataBase):
++    """
++    為已有的 qlib 資料庫新增 feature 欄位（不修改日曆與 instruments）。
++
++    只寫入新的 feature bin 檔；已存在的 bin 預設跳過，
++    設 overwrite=True 可強制覆寫。
++    """
++
++    def __init__(
++        self,
++        df: pd.DataFrame,
++        qlib_dir: str,
++        date_field_name: str = "date",
++        symbol_field_name: str = "instrument",
++        include_fields: str = "",
++        exclude_fields: str = "",
++        freq: str = "day",
++        max_workers: int = 16,
++        overwrite: bool = False,
++    ):
++        """
++        Parameters
++        ----------
++        df : pd.DataFrame
++            必須包含 date、symbol 以及要新增的 feature 欄位。
++        qlib_dir : str
++            已存在的 qlib 資料目錄（需有 calendars/ 與 instruments/）。
++        include_fields : str
++            要寫入的欄位（逗號分隔）；為空則自動取 df 中
++            除 date/symbol 以外的所有欄位。
++        exclude_fields : str
++            要排除的欄位（逗號分隔）。
++        overwrite : bool
++            若為 True，即使 bin 已存在也會覆寫。
++        """
++        self.df = df.copy()
++        self.symbol_field_name = symbol_field_name
++        self.date_field_name = date_field_name
++        self.freq = freq
++        self.works = max_workers
++        self.overwrite = overwrite
++        self._mode = self.ALL_MODE
++
++        if isinstance(exclude_fields, str):
++            exclude_fields = exclude_fields.split(",")
++        if isinstance(include_fields, str):
++            include_fields = include_fields.split(",")
++        self._exclude_fields = tuple(filter(lambda x: len(x) > 0, map(str.strip, exclude_fields)))
++        self._include_fields = tuple(filter(lambda x: len(x) > 0, map(str.strip, include_fields)))
++
++        self.qlib_dir = Path(qlib_dir).expanduser()
++        self._calendars_dir = self.qlib_dir / self.CALENDARS_DIR_NAME
++        self._features_dir = self.qlib_dir / self.FEATURES_DIR_NAME
++        self._instruments_dir = self.qlib_dir / self.INSTRUMENTS_DIR_NAME
++
++        self.calendar_format = self.DAILY_FORMAT if self.freq == "day" else self.HIGH_FREQ_FORMAT
++
++        self._preprocess_dataframe()
++
++        cal_path = self._calendars_dir / f"{self.freq}.txt"
++        if not cal_path.exists():
++            raise FileNotFoundError(f"找不到日曆文件: {cal_path}，請先用 DumpDataAll 建立資料庫")
++        self._calendar_list = self._read_calendars(cal_path)
++
++        inst_path = self._instruments_dir / self.INSTRUMENTS_FILE_NAME
++        if not inst_path.exists():
++            raise FileNotFoundError(f"找不到 instruments 文件: {inst_path}")
++        self._instruments = (
++            self._read_instruments(inst_path)
++            .set_index([self.symbol_field_name])
++            .to_dict(orient="index")
++        )
++
++    def _preprocess_dataframe(self):
++        if self.date_field_name not in self.df.columns:
++            raise ValueError(f"DataFrame 必須包含 '{self.date_field_name}' 欄位")
++        if self.symbol_field_name not in self.df.columns:
++            raise ValueError(f"DataFrame 必須包含 '{self.symbol_field_name}' 欄位")
++        if not pd.api.types.is_datetime64_any_dtype(self.df[self.date_field_name]):
++            self.df[self.date_field_name] = pd.to_datetime(self.df[self.date_field_name])
++        self.df[self.symbol_field_name] = self.df[self.symbol_field_name].astype(str)
++        self.df = self.df.drop_duplicates(subset=[self.symbol_field_name, self.date_field_name])
++
++    def get_dump_fields(self, df_columns: Iterable[str]) -> Iterable[str]:
++        base_fields = {self.date_field_name, self.symbol_field_name}
++        if self._include_fields:
++            return [f for f in self._include_fields if f not in base_fields]
++        candidates = set(df_columns) - base_fields
++        if self._exclude_fields:
++            candidates -= set(self._exclude_fields)
++        return list(candidates)
++
++    def _data_to_bin_new_features(
++        self,
++        df: pd.DataFrame,
++        calendar_list: List[pd.Timestamp],
++        features_dir: Path,
++    ):
++        """只寫入「不存在」的 feature bin（或 overwrite=True 時覆寫）。"""
++        if df.empty:
++            return
++        _df = self.data_merge_calendar(df, calendar_list)
++        if _df.empty:
++            logger.warning(f"{features_dir.name} data is not in calendars")
++            return
++        date_index = self.get_datetime_index(_df, calendar_list)
++        for field in self.get_dump_fields(_df.columns):
++            if field not in _df.columns:
++                continue
++            bin_path = features_dir / f"{field.lower()}.{self.freq}{self.DUMP_FILE_SUFFIX}"
++            if bin_path.exists() and not self.overwrite:
++                continue
++            np.hstack([date_index, _df[field]]).astype("<f").tofile(str(bin_path.resolve()))
++
++    def _dump_features(self):
++        logger.info("start dump new features......")
++        error_code = {}
++        grouped = self.df.groupby(self.symbol_field_name, group_keys=False)
++
++        for symbol, group_df in tqdm(grouped, desc="新增 feature"):
++            code = fname_to_code(str(symbol).lower()).upper()
++
++            features_dir = self._features_dir / code_to_fname(code).lower()
++            if not features_dir.exists():
++                logger.warning(f"股票 {code} 的 features 目錄不存在，跳過（如需新建股票請用 DumpDataFix）")
++                continue
++
++            if code in self._instruments:
++                inst_start = pd.Timestamp(self._instruments[code][self.INSTRUMENTS_START_FIELD])
++                inst_end = pd.Timestamp(self._instruments[code][self.INSTRUMENTS_END_FIELD])
++                sub_calendar = [d for d in self._calendar_list if inst_start <= d <= inst_end]
++            else:
++                logger.warning(f"股票 {code} 不在 instruments 中，跳過")
++                continue
++
++            _df = group_df.drop_duplicates(self.date_field_name).sort_values(self.date_field_name)
++            try:
++                self._data_to_bin_new_features(_df, sub_calendar, features_dir)
++            except Exception:
++                error_code[code] = traceback.format_exc()
++
++        if error_code:
++            logger.warning(f"dump new feature errors: {error_code}")
++        logger.info("end of new features dump.\n")
++
++    def dump(self):
++        self._dump_features()
++        logger.info("新 feature 寫入完成，日曆與 instruments 未修改。")
++
++
+ if __name__ == "__main__":
+     fire.Fire({"dump_all": DumpDataAll, "dump_fix": DumpDataFix, "dump_update": DumpDataUpdate})
+diff --git a/__init__.py b/__init__.py
+new file mode 100644
+index 00000000..e69de29b
+diff --git a/qlib/_version.py b/qlib/_version.py
+new file mode 100644
+index 00000000..4d6b3b09
+--- /dev/null
++++ b/qlib/_version.py
+@@ -0,0 +1,34 @@
++# file generated by setuptools-scm
++# don't change, don't track in version control
++
++__all__ = [
++    "__version__",
++    "__version_tuple__",
++    "version",
++    "version_tuple",
++    "__commit_id__",
++    "commit_id",
++]
++
++TYPE_CHECKING = False
++if TYPE_CHECKING:
++    from typing import Tuple
++    from typing import Union
++
++    VERSION_TUPLE = Tuple[Union[int, str], ...]
++    COMMIT_ID = Union[str, None]
++else:
++    VERSION_TUPLE = object
++    COMMIT_ID = object
++
++version: str
++__version__: str
++__version_tuple__: VERSION_TUPLE
++version_tuple: VERSION_TUPLE
++commit_id: COMMIT_ID
++__commit_id__: COMMIT_ID
++
++__version__ = version = '0.9.8.dev18'
++__version_tuple__ = version_tuple = (0, 9, 8, 'dev18')
++
++__commit_id__ = commit_id = 'g477160e4a'

@@ -12,4 +12,4 @@ The five canonical roles, using their default label strings (`needs-triage`, `ne
 
 ### Domain docs
 
-Single-context — one `CONTEXT.md` and one `docs/adr/` at the repo root, created lazily. See `docs/agents/domain.md`.
+Multi-context — see `CONTEXT-MAP.md` at the repo root (台股因子研究 at the root, 美國期貨 under `src/manage_database/Databento_future/`). See `docs/agents/domain.md`.

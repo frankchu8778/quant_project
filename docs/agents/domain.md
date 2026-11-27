@@ -12,7 +12,7 @@ If any of these files don't exist, **proceed silently**. Don't flag their absenc
 
 ## File structure
 
-**This repo is single-context** — one `CONTEXT.md` and one `docs/adr/` at the root. Neither exists yet; that's expected (see the rule above — proceed silently).
+**This repo is multi-context** — `CONTEXT-MAP.md` at the root lists each context's `CONTEXT.md` and `docs/adr/`. The 台股 context's files stay at the root.
 
 Single-context repo (most repos):
 

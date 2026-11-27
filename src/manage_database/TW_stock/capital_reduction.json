@@ -1,1 +1,66 @@
-[]
+[
+  {
+    "symbol": "2323",
+    "start_halt": "2026-10-01",
+    "resume_trading_date": "2026-10-12",
+    "adj_factor": 1.0110294117647058,
+    "event_date": "2026-10-01",
+    "ref_price": 10.88
+  },
+  {
+    "symbol": "3085",
+    "start_halt": "2026-10-01",
+    "resume_trading_date": "2026-10-12",
+    "adj_factor": 0.7761385503527902,
+    "event_date": "2026-10-01",
+    "ref_price": 15.59
+  },
+  {
+    "symbol": "2067",
+    "start_halt": "2026-10-07",
+    "resume_trading_date": "2026-10-19",
+    "adj_factor": 0.7511737089201878,
+    "event_date": "2026-10-07",
+    "ref_price": 6.39
+  },
+  {
+    "symbol": "3632",
+    "start_halt": "2026-10-07",
+    "resume_trading_date": "2026-10-19",
+    "adj_factor": 0.5382865807429871,
+    "event_date": "2026-10-07",
+    "ref_price": 13.19
+  },
+  {
+    "symbol": "4155",
+    "start_halt": "2026-10-07",
+    "resume_trading_date": "2026-10-19",
+    "adj_factor": 0.9673024523160763,
+    "event_date": "2026-10-07",
+    "ref_price": 14.68
+  },
+  {
+    "symbol": "6167",
+    "start_halt": "2026-10-07",
+    "resume_trading_date": "2026-10-19",
+    "adj_factor": 1.0,
+    "event_date": "2026-10-07",
+    "ref_price": 10.3
+  },
+  {
+    "symbol": "6173",
+    "start_halt": "2026-10-07",
+    "resume_trading_date": "2026-10-19",
+    "adj_factor": 0.9420193711025606,
+    "event_date": "2026-10-07",
+    "ref_price": 301.48
+  },
+  {
+    "symbol": "3625",
+    "start_halt": "2026-10-08",
+    "resume_trading_date": "2026-10-19",
+    "adj_factor": 0.5085599194360524,
+    "event_date": "2026-10-08",
+    "ref_price": 19.86
+  }
+]

@@ -14,10 +14,59 @@
     "avoid_early": "F"
   },
   {
-    "symbol": "5904",
-    "start_halt": "2026-07-30",
-    "resume_trading_date": "2026-08-10",
-    "reason": "面額變更，10元=>1元",
-    "avoid_early": "F"
+    "symbol": "2323",
+    "start_halt": "2026-10-01",
+    "resume_trading_date": "2026-10-12",
+    "reason": "現金減資",
+    "avoid_early": "T"
+  },
+  {
+    "symbol": "3085",
+    "start_halt": "2026-10-01",
+    "resume_trading_date": "2026-10-12",
+    "reason": "減資",
+    "avoid_early": "T"
+  },
+  {
+    "symbol": "2067",
+    "start_halt": "2026-10-07",
+    "resume_trading_date": "2026-10-19",
+    "reason": "減資",
+    "avoid_early": "T"
+  },
+  {
+    "symbol": "3632",
+    "start_halt": "2026-10-07",
+    "resume_trading_date": "2026-10-19",
+    "reason": "減資",
+    "avoid_early": "T"
+  },
+  {
+    "symbol": "4155",
+    "start_halt": "2026-10-07",
+    "resume_trading_date": "2026-10-19",
+    "reason": "現金減資",
+    "avoid_early": "T"
+  },
+  {
+    "symbol": "6167",
+    "start_halt": "2026-10-07",
+    "resume_trading_date": "2026-10-19",
+    "reason": "現金減資",
+    "avoid_early": "T"
+  },
+  {
+    "symbol": "6173",
+    "start_halt": "2026-10-07",
+    "resume_trading_date": "2026-10-19",
+    "reason": "現金減資",
+    "avoid_early": "T"
+  },
+  {
+    "symbol": "3625",
+    "start_halt": "2026-10-08",
+    "resume_trading_date": "2026-10-19",
+    "reason": "減資",
+    "avoid_early": "T"
   }
 ]
